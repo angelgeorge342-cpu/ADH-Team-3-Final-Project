@@ -22,6 +22,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 
+#include <stdio.h>
+#include <string.h>
+#include <stdint.h>
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -31,6 +35,11 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+
+#define LEFT_ESP32_ADDR  (0x08 << 1)
+#define RIGHT_ESP32_ADDR (0x09 << 1)
+#define I2C_TIMEOUT 100
+#define UPDATE_DELAY 500
 
 /* USER CODE END PD */
 
@@ -58,6 +67,11 @@ UART_HandleTypeDef huart2;
 UART_HandleTypeDef huart3;
 
 /* USER CODE BEGIN PV */
+
+uint8_t leftData, rightData;
+int8_t leftRSSI = -127, rightRSSI = -127;
+HAL_StatusTypeDef leftStatus, rightStatus;
+char uartBuffer[128];
 
 /* USER CODE END PV */
 
@@ -132,6 +146,9 @@ int main(void)
   MX_USB_OTG_FS_USB_Init();
   /* USER CODE BEGIN 2 */
 
+  const char startup[] = "RSSI Follower Initialized\r\n";
+  HAL_UART_Transmit(&huart1, (uint8_t *)startup, sizeof(startup) - 1, 100);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -141,6 +158,22 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    leftStatus = HAL_I2C_Master_Receive(&hi2c1, LEFT_ESP32_ADDR,
+                                        &leftData, 1, I2C_TIMEOUT);
+    rightStatus = HAL_I2C_Master_Receive(&hi2c1, RIGHT_ESP32_ADDR,
+                                         &rightData, 1, I2C_TIMEOUT);
+
+    leftRSSI = (leftStatus == HAL_OK) ? (int8_t)leftData : -127;
+    rightRSSI = (rightStatus == HAL_OK) ? (int8_t)rightData : -127;
+
+    snprintf(uartBuffer, sizeof(uartBuffer),
+             "Left: %d dBm [%s] | Right: %d dBm [%s]\r\n",
+             leftRSSI, leftStatus == HAL_OK ? "OK" : "ERROR",
+             rightRSSI, rightStatus == HAL_OK ? "OK" : "ERROR");
+
+    HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer,
+                      (uint16_t)strlen(uartBuffer), 100);
+    HAL_Delay(UPDATE_DELAY);
   }
   /* USER CODE END 3 */
 }
