@@ -1,0 +1,71 @@
+
+# ==========================================
+# Build directories
+# ==========================================
+build/
+Build/
+Debug/
+Release/
+cmake-build-*/
+out/
+
+# ==========================================
+# CMake generated files
+# ==========================================
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+CTestTestfile.cmake
+CMakeUserPresets.json
+.ninja_deps
+.ninja_log
+build.ninja
+
+# ==========================================
+# Compiled firmware and object files
+# ==========================================
+*.o
+*.obj
+*.elf
+*.hex
+*.bin
+*.map
+*.d
+*.a
+*.su
+*.list
+*.lst
+
+# ==========================================
+# STM32CubeIDE temporary files
+# ==========================================
+.metadata/
+*.launch
+*.log
+
+# ==========================================
+# VS Code local settings
+# ==========================================
+.vscode/*
+!.vscode/extensions.json
+
+# ==========================================
+# Windows temporary files
+# ==========================================
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ==========================================
+# macOS temporary files
+# ==========================================
+.DS_Store
+
+# ==========================================
+# General temporary and backup files
+# ==========================================
+*.tmp
+*.bak
+*.swp
+*~
