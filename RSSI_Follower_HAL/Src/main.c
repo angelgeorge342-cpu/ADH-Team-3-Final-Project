@@ -38,8 +38,35 @@
 
 #define LEFT_ESP32_ADDR  (0x08 << 1)
 #define RIGHT_ESP32_ADDR (0x09 << 1)
-#define I2C_TIMEOUT 100
-#define UPDATE_DELAY 500
+#define I2C_TIMEOUT 20      // ms; a 1-byte read takes <1 ms, so 20 is plenty
+#define UPDATE_DELAY 100    // ms per loop (was 500; steering needs faster updates)
+
+/* ---- Motors: Cytron MDD10A (PWMx = speed, DIRx = direction) ----
+ * Left : PWM1 <- D3 (PB0, TIM3_CH3)   DIR1 <- D4 (PA3)
+ * Right: PWM2 <- D6 (PB1, TIM3_CH4)   DIR2 <- D7 (PA4)
+ * TIM3: 120 MHz / (0+1) / (5999+1) = 20 kHz PWM
+ * (PB4/D5 avoided: it is a JTAG pin with a pull-up after reset -> motor
+ *  would see PWM HIGH = full speed until TIM3 is configured)          */
+#define PWM_PERIOD      (__HAL_TIM_GET_AUTORELOAD(&htim3) + 1U)  // follows CubeMX Period
+#define LEFT_FWD        GPIO_PIN_SET  // flip to GPIO_PIN_RESET if left wheel spins backwards
+#define RIGHT_FWD       GPIO_PIN_RESET  // flipped: right motor ran backwards on first test
+
+/* ---- Steering tuning (adjust on the floor) ---- */
+#define BASE_SPEED      40   // % duty when driving straight
+#define TURN_DELTA      30   // % slower on the inside wheel when turning
+#define RSSI_DEADBAND   4    // dB: |left-right| <= this -> go straight
+#define RSSI_TRIM_DEFAULT -8 // dB added to (left-right) if startup calibration fails.
+                             // Bias drifts (measured +5..+8 dB on 2026-12-09), so the
+                             // real trim is measured at every boot (see USER CODE 2).
+#define CAL_MIN_SAMPLES 10   // need >= 10 good readings during arming to trust calibration
+
+/* ---- Jump filter: ignore sudden spikes ---- */
+#define JUMP_LIMIT_DB      20  // a change bigger than this vs. last good value is suspicious
+#define JUMP_CONFIRM_LOOPS 5   // hold last good value this many loops (5 x 100 ms = 0.5 s);
+                               // if the jump is still there after that, accept it as real
+#define RSSI_CLOSE      -40  // dBm: average stronger than this -> arrived, stop
+#define RSSI_LOST       -120  // dBm: both weaker than this -> beacon lost, stop
+#define ARM_DELAY_MS    3000 // wait after reset before motors may move
 
 /* USER CODE END PD */
 
@@ -61,6 +88,8 @@ OSPI_HandleTypeDef hospi1;
 SPI_HandleTypeDef hspi1;
 SPI_HandleTypeDef hspi3;
 
+TIM_HandleTypeDef htim3;
+
 UART_HandleTypeDef huart4;
 UART_HandleTypeDef huart1;
 UART_HandleTypeDef huart2;
@@ -72,6 +101,15 @@ uint8_t leftData, rightData;
 int8_t leftRSSI = -127, rightRSSI = -127;
 HAL_StatusTypeDef leftStatus, rightStatus;
 char uartBuffer[128];
+int rssiTrim = RSSI_TRIM_DEFAULT;   // set by startup calibration
+
+typedef struct {
+  int good;          // last accepted value (dBm)
+  uint8_t pending;   // loops the current jump has persisted
+  uint8_t valid;     // has 'good' been set yet?
+} JumpFilter;
+JumpFilter leftFilter = {0}, rightFilter = {0};
+uint8_t leftHeld, rightHeld;        // 1 = this loop used the held value
 
 /* USER CODE END PV */
 
@@ -91,12 +129,81 @@ static void MX_USART1_UART_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_USB_OTG_FS_USB_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+/* Set one motor. speed: -100..100 (% duty), negative = reverse. */
+static void Motor_Set(uint32_t channel, GPIO_TypeDef *dirPort, uint16_t dirPin,
+                      GPIO_PinState fwd, int speed)
+{
+  if (speed > 100)  speed = 100;
+  if (speed < -100) speed = -100;
+
+  GPIO_PinState rev = (fwd == GPIO_PIN_SET) ? GPIO_PIN_RESET : GPIO_PIN_SET;
+  HAL_GPIO_WritePin(dirPort, dirPin, (speed >= 0) ? fwd : rev);
+
+  uint32_t duty = (uint32_t)(speed >= 0 ? speed : -speed);
+  __HAL_TIM_SET_COMPARE(&htim3, channel, duty * PWM_PERIOD / 100);  // CCR = duty% of period
+}
+
+/* Immediate hard stop, safe to call from Error_Handler even before TIM3 init:
+ * forces both PWM outputs LOW right now (OCxM = "force inactive" is not
+ * preloaded, unlike CCR) and zeroes the compare values. */
+void Motors_EmergencyStop(void)
+{
+  if (__HAL_RCC_TIM3_IS_CLK_ENABLED())
+  {
+    TIM3->CCMR2 = (TIM3->CCMR2 & ~(TIM_CCMR2_OC3M | TIM_CCMR2_OC4M))
+                  | TIM_CCMR2_OC3M_2 | TIM_CCMR2_OC4M_2;   // 0100 = force inactive
+    TIM3->CCR3 = 0;
+    TIM3->CCR4 = 0;
+  }
+}
+
+/* Read both ESP32s; a failed read is reported as -127 (same as "not found"). */
+static void Read_RSSI(void)
+{
+  leftStatus  = HAL_I2C_Master_Receive(&hi2c1, LEFT_ESP32_ADDR,  &leftData,  1, I2C_TIMEOUT);
+  rightStatus = HAL_I2C_Master_Receive(&hi2c1, RIGHT_ESP32_ADDR, &rightData, 1, I2C_TIMEOUT);
+  leftRSSI  = (leftStatus  == HAL_OK) ? (int8_t)leftData  : -127;
+  rightRSSI = (rightStatus == HAL_OK) ? (int8_t)rightData : -127;
+}
+
+/* Spike filter for one side. A reading that differs from the last good value by
+ * more than JUMP_LIMIT_DB is ignored (last good value returned, *held = 1) until it
+ * has persisted for JUMP_CONFIRM_LOOPS loops; then it is accepted as real. */
+static int Filter_Jump(JumpFilter *f, int raw, uint8_t *held)
+{
+  *held = 0;
+  if (!f->valid) { f->good = raw; f->valid = 1; return raw; }
+
+  int delta = raw - f->good;
+  if (delta < 0) delta = -delta;
+
+  if (delta <= JUMP_LIMIT_DB) {            // normal change: accept
+    f->good = raw;
+    f->pending = 0;
+    return raw;
+  }
+  if (++f->pending >= JUMP_CONFIRM_LOOPS) { // jump persisted: it's real
+    f->good = raw;
+    f->pending = 0;
+    return raw;
+  }
+  *held = 1;                                // suspected glitch: keep old value
+  return f->good;
+}
+
+static void Motors_Drive(int left, int right)
+{
+  Motor_Set(TIM_CHANNEL_3, ARD_D4_GPIO_Port, ARD_D4_Pin, LEFT_FWD,  left);
+  Motor_Set(TIM_CHANNEL_4, ARD_D7_GPIO_Port, ARD_D7_Pin, RIGHT_FWD, right);
+}
 
 /* USER CODE END 0 */
 
@@ -132,6 +239,7 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_TIM3_Init();
   MX_ADC1_Init();
   MX_DFSDM1_Init();
   MX_I2C1_Init();
@@ -149,6 +257,48 @@ int main(void)
   const char startup[] = "RSSI Follower Initialized\r\n";
   HAL_UART_Transmit(&huart1, (uint8_t *)startup, sizeof(startup) - 1, 100);
 
+  // Start PWM on both channels at 0% so motors are stopped
+  __HAL_DBGMCU_FREEZE_TIM3();   // PWM pauses when the debugger halts the core
+  if (HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3) != HAL_OK ||
+      HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  Motors_Drive(0, 0);
+
+  // Safety delay doubles as calibration: hold the beacon DEAD AHEAD during these 3 s.
+  // Average (left - right) = this robot's antenna bias right now; trim cancels it.
+  const char arming[] = "Calibrating 3 s - hold beacon straight ahead...\r\n";
+  HAL_UART_Transmit(&huart1, (uint8_t *)arming, sizeof(arming) - 1, 100);
+
+  int32_t calSum = 0;
+  int calN = 0;
+  for (uint32_t t = 0; t < ARM_DELAY_MS; t += UPDATE_DELAY)
+  {
+    Read_RSSI();
+    if (leftStatus == HAL_OK && rightStatus == HAL_OK &&
+        leftRSSI > RSSI_LOST && rightRSSI > RSSI_LOST)
+    {
+      calSum += leftRSSI - rightRSSI;
+      calN++;
+    }
+    HAL_Delay(UPDATE_DELAY);
+  }
+
+  if (calN >= CAL_MIN_SAMPLES)
+  {
+    int bias = (int)((calSum >= 0 ? calSum + calN / 2 : calSum - calN / 2) / calN); // rounded mean
+    rssiTrim = -bias;
+    snprintf(uartBuffer, sizeof(uartBuffer), "Calibrated: bias %+d dB from %d samples -> trim %+d\r\n",
+             bias, calN, rssiTrim);
+  }
+  else
+  {
+    snprintf(uartBuffer, sizeof(uartBuffer), "Calibration FAILED (%d samples) -> default trim %+d\r\n",
+             calN, rssiTrim);
+  }
+  HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer, (uint16_t)strlen(uartBuffer), 100);
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -158,18 +308,49 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    leftStatus = HAL_I2C_Master_Receive(&hi2c1, LEFT_ESP32_ADDR,
-                                        &leftData, 1, I2C_TIMEOUT);
-    rightStatus = HAL_I2C_Master_Receive(&hi2c1, RIGHT_ESP32_ADDR,
-                                         &rightData, 1, I2C_TIMEOUT);
+    Read_RSSI();
+    leftRSSI  = (int8_t)Filter_Jump(&leftFilter,  leftRSSI,  &leftHeld);
+    rightRSSI = (int8_t)Filter_Jump(&rightFilter, rightRSSI, &rightHeld);
 
-    leftRSSI = (leftStatus == HAL_OK) ? (int8_t)leftData : -127;
-    rightRSSI = (rightStatus == HAL_OK) ? (int8_t)rightData : -127;
+    // Status LED (green LED2): solid = both ESP32s answered,
+    // blinking = only one answered, off = neither answered
+    if (leftStatus == HAL_OK && rightStatus == HAL_OK) {
+        HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
+    } else if (leftStatus == HAL_OK || rightStatus == HAL_OK) {
+        HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+    } else {
+        HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+    }
+
+    // ---- Steering decision ----
+    int diff = leftRSSI - rightRSSI + rssiTrim;   // > 0: beacon is to the left (bias-corrected)
+    int avg  = (leftRSSI + rightRSSI) / 2;
+    int leftCmd = 0, rightCmd = 0;
+    const char *action;
+
+    if (leftStatus != HAL_OK || rightStatus != HAL_OK) {
+      action = "STOP-I2C";                    // can't trust half the data
+    } else if (leftRSSI <= RSSI_LOST && rightRSSI <= RSSI_LOST) {
+      action = "STOP-LOST";
+    } else if (leftRSSI <= RSSI_LOST || rightRSSI <= RSSI_LOST) {
+      action = "STOP-1SIDE";                  // one side heard nothing: -127 is "no data",
+                                              // not a weak signal -> never turn on it
+    } else if (avg >= RSSI_CLOSE) {
+      action = "STOP-CLOSE";
+    } else if (diff > RSSI_DEADBAND) {        // left stronger -> turn left
+      leftCmd = BASE_SPEED - TURN_DELTA;  rightCmd = BASE_SPEED;  action = "LEFT";
+    } else if (diff < -RSSI_DEADBAND) {       // right stronger -> turn right
+      leftCmd = BASE_SPEED;  rightCmd = BASE_SPEED - TURN_DELTA;  action = "RIGHT";
+    } else {
+      leftCmd = BASE_SPEED;  rightCmd = BASE_SPEED;  action = "STRAIGHT";
+    }
+    Motors_Drive(leftCmd, rightCmd);
 
     snprintf(uartBuffer, sizeof(uartBuffer),
-             "Left: %d dBm [%s] | Right: %d dBm [%s]\r\n",
-             leftRSSI, leftStatus == HAL_OK ? "OK" : "ERROR",
-             rightRSSI, rightStatus == HAL_OK ? "OK" : "ERROR");
+             "Left: %d dBm [%s]%s | Right: %d dBm [%s]%s | diff %+d | %s L=%d%% R=%d%%\r\n",
+             leftRSSI, leftStatus == HAL_OK ? "OK" : "ERROR", leftHeld ? " HOLD" : "",
+             rightRSSI, rightStatus == HAL_OK ? "OK" : "ERROR", rightHeld ? " HOLD" : "",
+             diff, action, leftCmd, rightCmd);
 
     HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer,
                       (uint16_t)strlen(uartBuffer), 100);
@@ -798,6 +979,59 @@ static void MX_USB_OTG_FS_USB_Init(void)
 }
 
 /**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 0;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 5999;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 0;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_4) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+  HAL_TIM_MspPostInit(&htim3);
+
+}
+
+/**
   * @brief GPIO Initialization Function
   * @param None
   * @retval None
@@ -863,20 +1097,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : ARD_D3_Pin */
-  GPIO_InitStruct.Pin = ARD_D3_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(ARD_D3_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pin : ARD_D6_Pin */
-  GPIO_InitStruct.Pin = ARD_D6_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  GPIO_InitStruct.Alternate = GPIO_AF2_TIM3;
-  HAL_GPIO_Init(ARD_D6_GPIO_Port, &GPIO_InitStruct);
 
   /*Configure GPIO pins : ARD_D8_Pin ISM43362_BOOT0_Pin ISM43362_WAKEUP_Pin LED2_Pin
                            SPSGRF_915_SDN_Pin ARD_D5_Pin SPSGRF_915_SPI3_CSN_Pin */
@@ -947,6 +1167,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
+  Motors_EmergencyStop();   // TIM3 keeps generating PWM in hardware even if we hang here
   __disable_irq();
   while (1)
   {
