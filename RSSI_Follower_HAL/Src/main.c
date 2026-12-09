@@ -51,22 +51,27 @@
 #define LEFT_FWD        GPIO_PIN_SET  // flip to GPIO_PIN_RESET if left wheel spins backwards
 #define RIGHT_FWD       GPIO_PIN_RESET  // flipped: right motor ran backwards on first test
 
-/* ---- Steering tuning (adjust on the floor) ---- */
-#define BASE_SPEED      40   // % duty when driving straight
-#define TURN_DELTA      30   // % slower on the inside wheel when turning
-#define RSSI_DEADBAND   4    // dB: |left-right| <= this -> go straight
-#define RSSI_TRIM_DEFAULT -8 // dB added to (left-right) if startup calibration fails.
-                             // Bias drifts (measured +5..+8 dB on 2026-12-09), so the
-                             // real trim is measured at every boot (see USER CODE 2).
-#define CAL_MIN_SAMPLES 10   // need >= 10 good readings during arming to trust calibration
+/* ---- Common ---- */
+#define RSSI_CLOSE      -60      // dBm: average stronger than this -> arrived, stop
+#define RSSI_LOST       -120     // dBm: at/below this = "no data" (ESP32 sends -127)
+#define ARM_DELAY_MS    3000     // wait after reset before motors may move
 
 /* ---- Jump filter: ignore sudden spikes ---- */
-#define JUMP_LIMIT_DB      20  // a change bigger than this vs. last good value is suspicious
-#define JUMP_CONFIRM_LOOPS 5   // hold last good value this many loops (5 x 100 ms = 0.5 s);
-                               // if the jump is still there after that, accept it as real
-#define RSSI_CLOSE      -40  // dBm: average stronger than this -> arrived, stop
-#define RSSI_LOST       -120  // dBm: both weaker than this -> beacon lost, stop
-#define ARM_DELAY_MS    3000 // wait after reset before motors may move
+#define JUMP_LIMIT_DB      20    // a change bigger than this vs. last good value is suspicious
+#define JUMP_CONFIRM_LOOPS 5     // hold last good value this many loops (0.5 s); then accept
+
+/* ---- Steering: left/right RSSI difference ---- */
+#define BASE_SPEED      100      // % duty straight = full speed (doubled from 50 on request)
+#define TURN_DELTA      50       // inside track slows by this much when turning (100 -> 50)
+#define DIFF_AVG_N      10       // average diff over 10 loops = 1 s (fading is slow/noisy)
+#define TURN_ENTER_DB   8        // start turning when |avg diff| > 8 dB
+#define TURN_EXIT_DB    2        // keep turning until |avg diff| < 2 dB (hysteresis)
+#define RSSI_TRIM_DEFAULT -1     // dB added to (L-R). Measured with laptop beacon ADH3_BEACON
+                                 // (20-30 ms adv), dead ahead, 540 samples: median raw L-R = +1.
+                                 // (Old -11 came from the slow phone/laptop data - invalid.)
+#define USE_AUTO_CAL    0        // 1 = re-measure trim during arming. Off: a 3 s window
+                                 // landed in fades and was off by ~4 dB both times.
+#define CAL_MIN_SAMPLES 10
 
 /* USER CODE END PD */
 
@@ -100,8 +105,13 @@ UART_HandleTypeDef huart3;
 uint8_t leftData, rightData;
 int8_t leftRSSI = -127, rightRSSI = -127;
 HAL_StatusTypeDef leftStatus, rightStatus;
-char uartBuffer[128];
-int rssiTrim = RSSI_TRIM_DEFAULT;   // set by startup calibration
+char uartBuffer[192];
+int rssiTrim = RSSI_TRIM_DEFAULT;
+
+/* Steering state */
+int diffHist[DIFF_AVG_N];
+uint8_t diffIdx = 0, diffCount = 0;
+int8_t turnState = 0;               // +1 turning left, -1 turning right, 0 straight
 
 typedef struct {
   int good;          // last accepted value (dBm)
@@ -205,6 +215,35 @@ static void Motors_Drive(int left, int right)
   Motor_Set(TIM_CHANNEL_4, ARD_D7_GPIO_Port, ARD_D7_Pin, RIGHT_FWD, right);
 }
 
+/* ================= Steering: left/right RSSI difference ================= */
+static void ModeA_Reset(void) { diffIdx = 0; diffCount = 0; turnState = 0; }
+
+/* linkOk: both ESP32s answered and both heard the beacon. Returns avg diff via *shown. */
+static void ModeA_Step(int linkOk, int avg, const char **action, int *lc, int *rc, int *shown)
+{
+  *lc = 0; *rc = 0;
+  if (!linkOk)            { *action = "STOP-NODATA"; ModeA_Reset(); *shown = 0; return; }
+  if (avg >= RSSI_CLOSE)  { *action = "STOP-CLOSE";  ModeA_Reset(); *shown = 0; return; }
+
+  // 1 s moving average of the bias-corrected difference
+  diffHist[diffIdx] = leftRSSI - rightRSSI + rssiTrim;
+  diffIdx = (diffIdx + 1) % DIFF_AVG_N;
+  if (diffCount < DIFF_AVG_N) diffCount++;
+  int sum = 0;
+  for (uint8_t i = 0; i < diffCount; i++) sum += diffHist[i];
+  int d = sum / diffCount;
+  *shown = d;
+
+  // Hysteresis: enter a turn at +-TURN_ENTER_DB, leave it only near 0
+  if (turnState == 0)       { if (d > TURN_ENTER_DB) turnState = 1; else if (d < -TURN_ENTER_DB) turnState = -1; }
+  else if (turnState == 1)  { if (d < TURN_EXIT_DB)  turnState = 0; }
+  else                      { if (d > -TURN_EXIT_DB) turnState = 0; }
+
+  if (turnState == 1)       { *lc = BASE_SPEED - TURN_DELTA; *rc = BASE_SPEED; *action = "LEFT"; }
+  else if (turnState == -1) { *lc = BASE_SPEED; *rc = BASE_SPEED - TURN_DELTA; *action = "RIGHT"; }
+  else                      { *lc = BASE_SPEED; *rc = BASE_SPEED;              *action = "STRAIGHT"; }
+}
+
 /* USER CODE END 0 */
 
 /**
@@ -266,6 +305,7 @@ int main(void)
   }
   Motors_Drive(0, 0);
 
+#if USE_AUTO_CAL
   // Safety delay doubles as calibration: hold the beacon DEAD AHEAD during these 3 s.
   // Average (left - right) = this robot's antenna bias right now; trim cancels it.
   const char arming[] = "Calibrating 3 s - hold beacon straight ahead...\r\n";
@@ -298,6 +338,12 @@ int main(void)
              calN, rssiTrim);
   }
   HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer, (uint16_t)strlen(uartBuffer), 100);
+#else
+  snprintf(uartBuffer, sizeof(uartBuffer), "Motors arm in %d ms | trim %+d\r\n", ARM_DELAY_MS, rssiTrim);
+  HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer, (uint16_t)strlen(uartBuffer), 100);
+  HAL_Delay(ARM_DELAY_MS);
+#endif
+  ModeA_Reset();
 
   /* USER CODE END 2 */
 
@@ -322,27 +368,18 @@ int main(void)
         HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
     }
 
-    // ---- Steering decision ----
-    int diff = leftRSSI - rightRSSI + rssiTrim;   // > 0: beacon is to the left (bias-corrected)
-    int avg  = (leftRSSI + rightRSSI) / 2;
-    int leftCmd = 0, rightCmd = 0;
-    const char *action;
+    // ---- Steering ----
+    int bothOk = (leftStatus == HAL_OK && rightStatus == HAL_OK);
+    int linkOk = bothOk && leftRSSI > RSSI_LOST && rightRSSI > RSSI_LOST;  // -127 = no data
+    int avg    = (leftRSSI + rightRSSI) / 2;
+    int leftCmd = 0, rightCmd = 0, shownDiff = leftRSSI - rightRSSI + rssiTrim;
+    const char *action = "STOP";
 
-    if (leftStatus != HAL_OK || rightStatus != HAL_OK) {
-      action = "STOP-I2C";                    // can't trust half the data
-    } else if (leftRSSI <= RSSI_LOST && rightRSSI <= RSSI_LOST) {
-      action = "STOP-LOST";
-    } else if (leftRSSI <= RSSI_LOST || rightRSSI <= RSSI_LOST) {
-      action = "STOP-1SIDE";                  // one side heard nothing: -127 is "no data",
-                                              // not a weak signal -> never turn on it
-    } else if (avg >= RSSI_CLOSE) {
-      action = "STOP-CLOSE";
-    } else if (diff > RSSI_DEADBAND) {        // left stronger -> turn left
-      leftCmd = BASE_SPEED - TURN_DELTA;  rightCmd = BASE_SPEED;  action = "LEFT";
-    } else if (diff < -RSSI_DEADBAND) {       // right stronger -> turn right
-      leftCmd = BASE_SPEED;  rightCmd = BASE_SPEED - TURN_DELTA;  action = "RIGHT";
+    if (!bothOk) {
+      action = "STOP-I2C";                    // never drive on half the data
+      ModeA_Reset();
     } else {
-      leftCmd = BASE_SPEED;  rightCmd = BASE_SPEED;  action = "STRAIGHT";
+      ModeA_Step(linkOk, avg, &action, &leftCmd, &rightCmd, &shownDiff);
     }
     Motors_Drive(leftCmd, rightCmd);
 
@@ -350,7 +387,7 @@ int main(void)
              "Left: %d dBm [%s]%s | Right: %d dBm [%s]%s | diff %+d | %s L=%d%% R=%d%%\r\n",
              leftRSSI, leftStatus == HAL_OK ? "OK" : "ERROR", leftHeld ? " HOLD" : "",
              rightRSSI, rightStatus == HAL_OK ? "OK" : "ERROR", rightHeld ? " HOLD" : "",
-             diff, action, leftCmd, rightCmd);
+             shownDiff, action, leftCmd, rightCmd);
 
     HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer,
                       (uint16_t)strlen(uartBuffer), 100);

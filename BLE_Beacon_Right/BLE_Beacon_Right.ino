@@ -1,5 +1,5 @@
 // BLE RSSI receiver, RIGHT unit (I2C slave 0x09)
-// Listens for the phone advertising as "MADDOXS_LAPTOP" and serves its RSSI to the STM32 over I2C.
+// Listens for the phone advertising as "ADH3_BEACON" and serves its RSSI to the STM32 over I2C.
 
 #include <BLEDevice.h>
 #include <BLEScan.h>
@@ -17,7 +17,7 @@
 #define EMA_ALPHA     0.3f      // smoothing: 0 = frozen, 1 = no smoothing
 #define DEBUG_ALL     0         // 1 = print every named BLE device seen (set 0 when done)
 
-const char* beaconName = "MADDOXS_LAPTOP";
+const char* beaconName = "ADH3_BEACON";   // Linux laptop: bluetoothctl advertise
 
 // ===== STATE =====
 BLEScan* pBLEScan;
@@ -28,6 +28,8 @@ volatile int lastRawRSSI = -127;
 volatile bool newPacket = false;
 // Callback (BLE task) and loop() can run on different cores -> guard shared state
 portMUX_TYPE rssiMux = portMUX_INITIALIZER_UNLOCKED;
+volatile uint32_t pktCount = 0;   // target packets received since last report (diagnostic)
+volatile uint32_t allCount = 0;   // packets from ANY device since last report (diagnostic)
 
 // ===== I2C: STM32 asks -> send 1 byte (signed dBm) =====
 void requestEvent() {
@@ -37,6 +39,7 @@ void requestEvent() {
 // ===== BLE: runs for EVERY advertisement packet received =====
 class BeaconCallback : public BLEAdvertisedDeviceCallbacks {
     void onResult(BLEAdvertisedDevice device) override {
+        allCount++;   // every advertisement the ESP32 hears, any device
 #if DEBUG_ALL
         // Print every named device so we can see what the ESP32 actually hears
         if (device.haveName()) {
@@ -55,6 +58,7 @@ class BeaconCallback : public BLEAdvertisedDeviceCallbacks {
             lastRawRSSI = raw;
             lastSeenMs = millis();
             newPacket = true;
+            pktCount++;
             portEXIT_CRITICAL(&rssiMux);
         }
     }
@@ -92,9 +96,13 @@ void loop() {
     int raw = lastRawRSSI;
     int8_t smoothed = latestRSSI;
     bool lost = (millis() - lastSeenMs > LOST_MS);
+    uint32_t pkts = pktCount;  pktCount = 0;
+    uint32_t all  = allCount;  allCount = 0;
     if (lost) { smoothRSSI = -127.0f; latestRSSI = -127; }
     portEXIT_CRITICAL(&rssiMux);
 
-    if (lost)       Serial.println("Beacon not found");
-    else if (fresh) Serial.printf("raw %d dBm | smoothed %d dBm\n", raw, smoothed);
+    // pkts = how many beacon packets arrived during this ~1 s scan (expect ~10 at 100 ms interval)
+    if (lost)       Serial.printf("Beacon not found | pkts %lu | all %lu\n", (unsigned long)pkts, (unsigned long)all);
+    else if (fresh) Serial.printf("raw %d dBm | smoothed %d dBm | pkts %lu | all %lu\n", raw, smoothed, (unsigned long)pkts, (unsigned long)all);
+    else            Serial.printf("no new packet | pkts %lu | all %lu\n", (unsigned long)pkts, (unsigned long)all);
 }
