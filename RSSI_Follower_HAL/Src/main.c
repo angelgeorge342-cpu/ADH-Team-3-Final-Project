@@ -52,7 +52,7 @@
 #define RIGHT_FWD       GPIO_PIN_RESET  // flipped: right motor ran backwards on first test
 
 /* ---- Common ---- */
-#define RSSI_CLOSE      -60      // dBm: average stronger than this -> arrived, stop
+#define RSSI_CLOSE      -50      // dBm: average stronger than this -> arrived, stop
 #define RSSI_LOST       -120     // dBm: at/below this = "no data" (ESP32 sends -127)
 #define ARM_DELAY_MS    3000     // wait after reset before motors may move
 
@@ -61,11 +61,33 @@
 #define JUMP_CONFIRM_LOOPS 5     // hold last good value this many loops (0.5 s); then accept
 
 /* ---- Steering: left/right RSSI difference ---- */
-#define BASE_SPEED      100      // % duty straight = full speed (doubled from 50 on request)
-#define TURN_DELTA      50       // inside track slows by this much when turning (100 -> 50)
-#define DIFF_AVG_N      10       // average diff over 10 loops = 1 s (fading is slow/noisy)
-#define TURN_ENTER_DB   8        // start turning when |avg diff| > 8 dB
-#define TURN_EXIT_DB    2        // keep turning until |avg diff| < 2 dB (hysteresis)
+/* Speed: fast when far, slow when close (#2, #5) */
+#define MAX_SPEED       70       // % duty when beacon is far (100 overshot turns)
+#define MIN_SPEED       35       // % duty just before stopping
+#define RSSI_FAR        -70      // dBm: at/below this -> MAX_SPEED; ramps down to MIN at RSSI_CLOSE
+#define CLOSE_HYST_DB   5        // stop at RSSI_CLOSE, resume only below RSSI_CLOSE-5 (#4)
+
+/* Proportional steering (#1) */
+#define DIFF_AVG_N      5        // average diff over 5 loops = 0.5 s (#3, was 1 s)
+#define DIFF_DEADBAND   2        // |diff| <= 2 dB treated as 0 (noise)
+#define KP_DIFF_PCT     3.0f     // no-gyro fallback: % track difference per dB of diff
+
+/* Gyro (LSM6DSL on I2C2): diff -> target turn rate; gyro makes the robot hit that rate */
+#define KP_TURN_DPS     4.0f     // target yaw rate (deg/s) per dB of diff  (diff +8 -> 32 deg/s left)
+#define MAX_TURN_DPS    60.0f    // never ask for more than this turn rate
+#define KFF_RATE        0.5f     // feed-forward: % track difference per deg/s target (open-loop guess)
+#define KP_RATE         0.4f     // % per deg/s of rate error (correction from gyro)
+#define KI_RATE         0.03f    // % per deg/s per loop (removes steady drift, e.g. one weaker track)
+#define RATE_I_MAX      20.0f    // integral clamp (%)
+#define GYRO_SIGN       1        // flip to -1 if turning LEFT by hand shows NEGATIVE yaw
+
+/* ---- HC-SR04 ultrasonic: TRIG <- D8 (PB2), ECHO -> D2 (PD14) via 5V->3.3V divider ---- */
+#define STOP_CM         30       // anything closer than this -> stop (target or obstacle)
+#define RESUME_CM       40       // must be farther than this to drive again (hysteresis)
+#define SLOW_CM         80       // closer than this -> speed ramps down toward MIN_SPEED
+#define RSSI_NEAR       -60      // dBm: beacon this strong + something ahead = "ARRIVED" (else OBSTACLE)
+#define US_TIMEOUT_US   25000    // no echo within 25 ms (> ~4 m) -> treat as "nothing ahead"
+#define US_NONE_CM      999      // value used for "nothing in range"
 #define RSSI_TRIM_DEFAULT -1     // dB added to (L-R). Measured with laptop beacon ADH3_BEACON
                                  // (20-30 ms adv), dead ahead, 540 samples: median raw L-R = +1.
                                  // (Old -11 came from the slow phone/laptop data - invalid.)
@@ -111,7 +133,21 @@ int rssiTrim = RSSI_TRIM_DEFAULT;
 /* Steering state */
 int diffHist[DIFF_AVG_N];
 uint8_t diffIdx = 0, diffCount = 0;
-int8_t turnState = 0;               // +1 turning left, -1 turning right, 0 straight
+uint8_t arrived = 0;                // 1 = stopped at beacon (with hysteresis)
+
+/* Ultrasonic state */
+int usHist[3] = {US_NONE_CM, US_NONE_CM, US_NONE_CM};   // last 3 readings -> median
+uint8_t usIdx = 0;
+int distCm = US_NONE_CM;            // filtered distance ahead
+uint8_t blocked = 0;                // 1 = something within STOP_CM (with hysteresis)
+
+/* Gyro state */
+uint8_t gyroAddr = 0;               // 8-bit I2C address that answered (0 = no gyro)
+uint8_t gyroOk = 0, gyroFresh = 0;
+float gyroBias = 0.0f;              // deg/s measured at rest during arming
+float yawRate = 0.0f;               // deg/s, + = turning left (CCW from above)
+float targetRate = 0.0f;            // deg/s the steering asked for
+float rateI = 0.0f;                 // integral term (%)
 
 typedef struct {
   int good;          // last accepted value (dBm)
@@ -215,17 +251,126 @@ static void Motors_Drive(int left, int right)
   Motor_Set(TIM_CHANNEL_4, ARD_D7_GPIO_Port, ARD_D7_Pin, RIGHT_FWD, right);
 }
 
-/* ================= Steering: left/right RSSI difference ================= */
-static void ModeA_Reset(void) { diffIdx = 0; diffCount = 0; turnState = 0; }
+/* ================= Gyro: LSM6DSL on I2C2 (onboard) ================= */
+#define LSM6DSL_WHO_AM_I  0x0F   // reads 0x6A
+#define LSM6DSL_CTRL2_G   0x11
+#define LSM6DSL_CTRL3_C   0x12
+#define LSM6DSL_OUTZ_L_G  0x26
+#define GYRO_DPS_PER_LSB  0.00875f   // 250 dps full scale: 8.75 mdps/LSB
 
-/* linkOk: both ESP32s answered and both heard the beacon. Returns avg diff via *shown. */
-static void ModeA_Step(int linkOk, int avg, const char **action, int *lc, int *rc, int *shown)
+static uint8_t Gyro_Init(void)
 {
-  *lc = 0; *rc = 0;
-  if (!linkOk)            { *action = "STOP-NODATA"; ModeA_Reset(); *shown = 0; return; }
-  if (avg >= RSSI_CLOSE)  { *action = "STOP-CLOSE";  ModeA_Reset(); *shown = 0; return; }
+  const uint8_t addrs[2] = {0xD4, 0xD6};   // SA0 low / high (8-bit HAL addresses)
+  for (int i = 0; i < 2; i++) {
+    uint8_t who = 0;
+    if (HAL_I2C_Mem_Read(&hi2c2, addrs[i], LSM6DSL_WHO_AM_I, I2C_MEMADD_SIZE_8BIT, &who, 1, 10) == HAL_OK
+        && who == 0x6A) {
+      gyroAddr = addrs[i];
+      uint8_t ctrl3 = 0x44;   // BDU=1 (no torn reads), IF_INC=1 (auto-increment)
+      uint8_t ctrl2 = 0x40;   // gyro ODR 104 Hz, 250 dps
+      if (HAL_I2C_Mem_Write(&hi2c2, gyroAddr, LSM6DSL_CTRL3_C, I2C_MEMADD_SIZE_8BIT, &ctrl3, 1, 10) == HAL_OK &&
+          HAL_I2C_Mem_Write(&hi2c2, gyroAddr, LSM6DSL_CTRL2_G, I2C_MEMADD_SIZE_8BIT, &ctrl2, 1, 10) == HAL_OK)
+        return 1;
+    }
+  }
+  return 0;
+}
 
-  // 1 s moving average of the bias-corrected difference
+/* Raw yaw rate in deg/s (no bias removed). Returns 0 on I2C failure. */
+static uint8_t Gyro_ReadZ(float *dps)
+{
+  uint8_t b[2];
+  if (HAL_I2C_Mem_Read(&hi2c2, gyroAddr, LSM6DSL_OUTZ_L_G, I2C_MEMADD_SIZE_8BIT, b, 2, 5) != HAL_OK)
+    return 0;
+  int16_t raw = (int16_t)((b[1] << 8) | b[0]);
+  *dps = GYRO_SIGN * raw * GYRO_DPS_PER_LSB;
+  return 1;
+}
+
+/* ================= HC-SR04 ultrasonic ================= */
+/* Microsecond timing from the CPU cycle counter (DWT): 120 MHz -> 120 cycles per us */
+static void Us_TimerInit(void)
+{
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+static inline uint32_t Us_Now(void) { return DWT->CYCCNT / (SystemCoreClock / 1000000U); }
+
+/* One measurement: 10 us TRIG pulse, then time how long ECHO stays high.
+ * Sound: ~58 us per cm round trip. Returns cm, or US_NONE_CM if no echo / out of range.
+ * Blocks at most ~2 x US_TIMEOUT_US. */
+static int Us_MeasureCm(void)
+{
+  HAL_GPIO_WritePin(ARD_D8_GPIO_Port, ARD_D8_Pin, GPIO_PIN_SET);
+  uint32_t t0 = Us_Now();
+  while (Us_Now() - t0 < 10) { }
+  HAL_GPIO_WritePin(ARD_D8_GPIO_Port, ARD_D8_Pin, GPIO_PIN_RESET);
+
+  t0 = Us_Now();                                            // wait for ECHO to go high
+  while (HAL_GPIO_ReadPin(ARD_D2_GPIO_Port, ARD_D2_Pin) == GPIO_PIN_RESET)
+    if (Us_Now() - t0 > US_TIMEOUT_US) return US_NONE_CM;   // sensor missing / not responding
+
+  uint32_t start = Us_Now();                                // measure how long it stays high
+  while (HAL_GPIO_ReadPin(ARD_D2_GPIO_Port, ARD_D2_Pin) == GPIO_PIN_SET)
+    if (Us_Now() - start > US_TIMEOUT_US) return US_NONE_CM; // nothing in range
+  return (int)((Us_Now() - start) / 58U);
+}
+
+/* Median of the last 3 readings: removes single bad echoes (HC-SR04 throws a few) */
+static int Us_Filtered(int newCm)
+{
+  usHist[usIdx] = newCm;
+  usIdx = (usIdx + 1) % 3;
+  int a = usHist[0], b = usHist[1], c = usHist[2];
+  if (a > b) { int t = a; a = b; b = t; }
+  if (b > c) { int t = b; b = c; c = t; }
+  if (a > b) { int t = a; a = b; b = t; }
+  return b;
+}
+
+/* Distance ahead -> speed cap: MAX when clear, down to MIN_SPEED at STOP_CM */
+static int SpeedForRange(int cm)
+{
+  if (cm >= SLOW_CM) return MAX_SPEED;
+  if (cm <= STOP_CM) return MIN_SPEED;
+  return MIN_SPEED + (MAX_SPEED - MIN_SPEED) * (cm - STOP_CM) / (SLOW_CM - STOP_CM);
+}
+
+/* ================= Steering ================= */
+static void Steer_Reset(void) { diffIdx = 0; diffCount = 0; rateI = 0.0f; targetRate = 0.0f; }
+
+/* Distance -> speed: MAX_SPEED when far (<= RSSI_FAR), ramps down to MIN_SPEED at RSSI_CLOSE */
+static int SpeedForDistance(int avg)
+{
+  if (avg <= RSSI_FAR)   return MAX_SPEED;
+  if (avg >= RSSI_CLOSE) return MIN_SPEED;
+  return MIN_SPEED + (MAX_SPEED - MIN_SPEED) * (RSSI_CLOSE - avg) / (RSSI_CLOSE - RSSI_FAR);
+}
+
+static int Clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+/* linkOk: both ESP32s answered and both heard the beacon. Returns averaged diff via *shown. */
+static void Steer_Step(int linkOk, int avg, const char **action, int *lc, int *rc, int *shown)
+{
+  *lc = 0; *rc = 0; *shown = 0;
+  // Safety first: something within STOP_CM -> stop, whatever the RSSI says (hysteresis to RESUME_CM)
+  if (blocked) { if (distCm > RESUME_CM) blocked = 0; }
+  else         { if (distCm < STOP_CM)   blocked = 1; }
+  if (blocked) {
+    *action = (linkOk && avg >= RSSI_NEAR) ? "STOP-ARRIVED" : "STOP-OBSTACLE";
+    Steer_Reset();
+    return;
+  }
+
+  if (!linkOk) { *action = "STOP-NODATA"; Steer_Reset(); return; }
+
+  // Arrival with hysteresis: stop at RSSI_CLOSE, resume only below RSSI_CLOSE - CLOSE_HYST_DB
+  if (arrived) { if (avg < RSSI_CLOSE - CLOSE_HYST_DB) arrived = 0; }
+  else         { if (avg >= RSSI_CLOSE) arrived = 1; }
+  if (arrived) { *action = "STOP-CLOSE"; Steer_Reset(); return; }
+
+  // 0.5 s moving average of the bias-corrected difference (> 0: beacon to the left)
   diffHist[diffIdx] = leftRSSI - rightRSSI + rssiTrim;
   diffIdx = (diffIdx + 1) % DIFF_AVG_N;
   if (diffCount < DIFF_AVG_N) diffCount++;
@@ -233,15 +378,32 @@ static void ModeA_Step(int linkOk, int avg, const char **action, int *lc, int *r
   for (uint8_t i = 0; i < diffCount; i++) sum += diffHist[i];
   int d = sum / diffCount;
   *shown = d;
+  if (d >= -DIFF_DEADBAND && d <= DIFF_DEADBAND) d = 0;
 
-  // Hysteresis: enter a turn at +-TURN_ENTER_DB, leave it only near 0
-  if (turnState == 0)       { if (d > TURN_ENTER_DB) turnState = 1; else if (d < -TURN_ENTER_DB) turnState = -1; }
-  else if (turnState == 1)  { if (d < TURN_EXIT_DB)  turnState = 0; }
-  else                      { if (d > -TURN_EXIT_DB) turnState = 0; }
+  int base = SpeedForDistance(avg);               // slow down as the beacon gets close (RSSI)
+  int capR = SpeedForRange(distCm);               // ...and as anything ahead gets close (ultrasonic)
+  if (capR < base) base = capR;
+  float corr;                                    // + = turn left (right track faster)
+  if (gyroOk && gyroFresh) {
+    // Outer loop: RSSI difference -> how fast we WANT to turn
+    targetRate = KP_TURN_DPS * d;
+    if (targetRate >  MAX_TURN_DPS) targetRate =  MAX_TURN_DPS;
+    if (targetRate < -MAX_TURN_DPS) targetRate = -MAX_TURN_DPS;
+    // Inner loop: gyro says how fast we ARE turning; push the tracks until they match
+    float err = targetRate - yawRate;
+    rateI += KI_RATE * err;
+    if (rateI >  RATE_I_MAX) rateI =  RATE_I_MAX;
+    if (rateI < -RATE_I_MAX) rateI = -RATE_I_MAX;
+    corr = KFF_RATE * targetRate + KP_RATE * err + rateI;
+  } else {
+    targetRate = 0.0f;
+    corr = KP_DIFF_PCT * d;                      // no gyro: plain proportional steering
+  }
 
-  if (turnState == 1)       { *lc = BASE_SPEED - TURN_DELTA; *rc = BASE_SPEED; *action = "LEFT"; }
-  else if (turnState == -1) { *lc = BASE_SPEED; *rc = BASE_SPEED - TURN_DELTA; *action = "RIGHT"; }
-  else                      { *lc = BASE_SPEED; *rc = BASE_SPEED;              *action = "STRAIGHT"; }
+  int c = (int)corr;
+  *lc = Clamp(base - c, 0, 100);                 // never reverse a track while following
+  *rc = Clamp(base + c, 0, 100);
+  *action = (c > 3) ? "LEFT" : (c < -3) ? "RIGHT" : "STRAIGHT";
 }
 
 /* USER CODE END 0 */
@@ -339,11 +501,31 @@ int main(void)
   }
   HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer, (uint16_t)strlen(uartBuffer), 100);
 #else
-  snprintf(uartBuffer, sizeof(uartBuffer), "Motors arm in %d ms | trim %+d\r\n", ARM_DELAY_MS, rssiTrim);
+  snprintf(uartBuffer, sizeof(uartBuffer), "Motors arm in %d ms | trim %+d | keep robot STILL (gyro calibration)\r\n",
+           ARM_DELAY_MS, rssiTrim);
   HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer, (uint16_t)strlen(uartBuffer), 100);
-  HAL_Delay(ARM_DELAY_MS);
+
+  Us_TimerInit();
+
+  // Gyro: detect, then average its output while the robot is still -> bias (zero offset)
+  gyroOk = Gyro_Init();
+  float bsum = 0.0f; int bn = 0;
+  for (uint32_t t = 0; t < ARM_DELAY_MS; t += 10) {
+    float z;
+    if (gyroOk && Gyro_ReadZ(&z)) { bsum += z; bn++; }
+    HAL_Delay(10);
+  }
+  if (gyroOk && bn > 50) {
+    gyroBias = bsum / bn;
+    snprintf(uartBuffer, sizeof(uartBuffer), "Gyro OK at 0x%02X, bias %+d mdps (%d samples)\r\n",
+             gyroAddr, (int)(gyroBias * 1000.0f), bn);   // nano printf has no %f
+  } else {
+    gyroOk = 0;
+    snprintf(uartBuffer, sizeof(uartBuffer), "Gyro NOT found -> proportional steering without gyro\r\n");
+  }
+  HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer, (uint16_t)strlen(uartBuffer), 100);
 #endif
-  ModeA_Reset();
+  Steer_Reset();
 
   /* USER CODE END 2 */
 
@@ -368,6 +550,16 @@ int main(void)
         HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
     }
 
+    // ---- Gyro: current yaw rate ----
+    gyroFresh = 0;
+    if (gyroOk) {
+      float z;
+      if (Gyro_ReadZ(&z)) { yawRate = z - gyroBias; gyroFresh = 1; }
+    }
+
+    // ---- Ultrasonic: distance to whatever is ahead ----
+    distCm = Us_Filtered(Us_MeasureCm());
+
     // ---- Steering ----
     int bothOk = (leftStatus == HAL_OK && rightStatus == HAL_OK);
     int linkOk = bothOk && leftRSSI > RSSI_LOST && rightRSSI > RSSI_LOST;  // -127 = no data
@@ -377,17 +569,17 @@ int main(void)
 
     if (!bothOk) {
       action = "STOP-I2C";                    // never drive on half the data
-      ModeA_Reset();
+      Steer_Reset();
     } else {
-      ModeA_Step(linkOk, avg, &action, &leftCmd, &rightCmd, &shownDiff);
+      Steer_Step(linkOk, avg, &action, &leftCmd, &rightCmd, &shownDiff);
     }
     Motors_Drive(leftCmd, rightCmd);
 
     snprintf(uartBuffer, sizeof(uartBuffer),
-             "Left: %d dBm [%s]%s | Right: %d dBm [%s]%s | diff %+d | %s L=%d%% R=%d%%\r\n",
+             "Left: %d dBm [%s]%s | Right: %d dBm [%s]%s | diff %+d | %s L=%d%% R=%d%% | yaw %+d tgt %+d dps | dist %d cm\r\n",
              leftRSSI, leftStatus == HAL_OK ? "OK" : "ERROR", leftHeld ? " HOLD" : "",
              rightRSSI, rightStatus == HAL_OK ? "OK" : "ERROR", rightHeld ? " HOLD" : "",
-             shownDiff, action, leftCmd, rightCmd);
+             shownDiff, action, leftCmd, rightCmd, (int)yawRate, (int)targetRate, distCm);
 
     HAL_UART_Transmit(&huart1, (uint8_t *)uartBuffer,
                       (uint16_t)strlen(uartBuffer), 100);
